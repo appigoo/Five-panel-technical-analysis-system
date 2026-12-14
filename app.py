@@ -47,6 +47,7 @@ with st.expander("📖 如何解讀本圖表 (新手必看)"):
 | 🔵 深藍K | 漲勢延續 |
 | 🟡 黃K | 看跌警訊 |
 | 🩵 淺藍K | 跌勢延續 |
+| ⚪ 灰K | 趨勢不明(價格與緞帶方向矛盾，或均線資料不足) |
 單一根紅黃K來回翻轉是雜訊，不用理會；只有連續3天收盤跌破緞帶下緣，才是真正的轉空訊號(緞帶跌破確認)。
 
 **面板1：中期趨勢緞帶**
@@ -84,10 +85,13 @@ def load_insider_buys(tk):
         raw = raw.copy()
         date_col = "Start Date" if "Start Date" in raw.columns else raw.columns[0]
         raw["Date"] = pd.to_datetime(raw[date_col], errors="coerce")
-        trans_col = "Transaction" if "Transaction" in raw.columns else None
-        if trans_col:
-            is_buy = raw[trans_col].astype(str).str.contains("Purchase|Buy", case=False, na=False)
-            raw = raw[is_buy]
+        # yfinance 的買賣描述通常在 Text 欄，Transaction 欄常是空白，兩欄一起判斷
+        desc = pd.Series("", index=raw.index)
+        for col in ("Transaction", "Text"):
+            if col in raw.columns:
+                desc = desc + " " + raw[col].fillna("").astype(str)
+        is_buy = desc.str.contains(r"\b(?:purchase|buy)\b", case=False, regex=True)
+        raw = raw[is_buy]   # 兩欄都沒有描述時不視為買進
         out = pd.DataFrame({
             "Date": raw["Date"],
             "Insider": raw.get("Insider", "未知"),
@@ -116,9 +120,15 @@ def compute_all(df, short, mid):
     cat = pd.Series("none", index=d.index)
     cat[bullish_body & swing_low] = "red_signal"          # 看漲反轉訊號
     cat[(~bullish_body) & swing_high] = "yellow_signal"    # 看跌反轉訊號
-    cat[(cat == "none") & bullish_body & d["ribbon_up"]] = "darkblue_cont"     # 上漲延續
-    cat[(cat == "none") & (~bullish_body) & (~d["ribbon_up"])] = "lightblue_cont"  # 下跌延續
-    cat[cat == "none"] = np.where(bullish_body[cat == "none"], "darkblue_cont", "lightblue_cont")
+    # 延續類別看趨勢(緞帶方向+價格位置)，不看單根K棒漲跌
+    ribbon_ready = d["MA_short"].notna() & d["MA_mid"].notna()
+    ribbon_low = d[["MA_short", "MA_mid"]].min(axis=1)
+    ribbon_high = d[["MA_short", "MA_mid"]].max(axis=1)
+    up_trend = ribbon_ready & d["ribbon_up"] & (d["Close"] >= ribbon_low)
+    down_trend = ribbon_ready & (~d["ribbon_up"]) & (d["Close"] <= ribbon_high)
+    cat[(cat == "none") & up_trend] = "darkblue_cont"      # 上漲延續
+    cat[(cat == "none") & down_trend] = "lightblue_cont"   # 下跌延續
+    cat[cat == "none"] = "neutral"                         # 緞帶與價格矛盾，或均線資料不足
     d["candle_cat"] = cat
 
     # ---- 面板2：技術專家情緒 (KD 模擬) ----
@@ -316,8 +326,8 @@ def find_momentum_levels(d, vol_window=60, top_pct=0.8, min_gap_pct=0.03):
     return deduped
 
 
-def attach_insider_signals(d, insider_df, window_days=3):
-    """把內部人(董監高)買進紀錄對應到最接近的K棒，並判定是否與看漲K線同步出現(內部人確認訊號)"""
+def attach_insider_signals(d, insider_df, interval="1wk"):
+    """把內部人(董監高)買進紀錄歸到涵蓋該交易日的K棒，並判定是否與看漲K線同步出現(內部人確認訊號)"""
     d = d.copy()
     d["insider_buy"] = False
     d["insider_buy_note"] = ""
@@ -330,9 +340,10 @@ def attach_insider_signals(d, insider_df, window_days=3):
         buy_date = row["Date"]
         if pd.isna(buy_date):
             continue
-        diffs = np.abs((idx - buy_date).days)
-        min_i = int(diffs.argmin())
-        if diffs[min_i] <= window_days:
+        # K棒日期是該期間的起點，取交易日當天或之前最近的一根
+        min_i = int(idx.searchsorted(buy_date, side="right")) - 1
+        max_gap = {"1d": 4, "1wk": 7, "1mo": 31}[interval]
+        if min_i >= 0 and (buy_date - idx[min_i]).days < max_gap:
             d.iloc[min_i, d.columns.get_loc("insider_buy")] = True
             note = f"{row.get('Insider', '內部人')}買進"
             existing = d.iloc[min_i, d.columns.get_loc("insider_buy_note")]
@@ -364,6 +375,7 @@ COLOR_MAP = {
     "yellow_signal": "#ffd400",
     "darkblue_cont": "#0b3d91",
     "lightblue_cont": "#7ec8ff",
+    "neutral": "#9e9e9e",
 }
 
 
@@ -583,8 +595,8 @@ def verdict_table(d):
     last = d.iloc[-1]
     rows = []
 
-    rows.append(["K線訊號", last["candle_cat"], "紅=看漲反轉／黃=看跌反轉／深藍=漲勢延續／淺藍=跌勢延續"])
-    rows.append(["中期趨勢緞帶", "紅(上漲)" if last["ribbon_up"] else "藍(下跌)", f"短均{last['MA_short']:.2f} vs 中均{last['MA_mid']:.2f}"])
+    rows.append(["K線訊號", last["candle_cat"], "紅=看漲反轉／黃=看跌反轉／深藍=漲勢延續／淺藍=跌勢延續／neutral(灰)=趨勢不明"])
+    rows.append(["中期趨勢緞帶", ribbon_label(last), f"短均{last['MA_short']:.2f} vs 中均{last['MA_mid']:.2f}"])
     rows.append(["技術專家情緒", f"{last['te_bar']:.1f}", "≥50 看漲情緒／<50 看跌情緒"])
     rows.append(["主力(鯨魚)佔比", f"{last['whale_pct']:.1f}%", "≥50% 有撐；≥75% 具備噴出動能"])
     rows.append(["主力籌碼斜率(20K棒)", f"{last['whale_slope20']:.2f}", ">0.5 代表主力持續加碼(籌碼翻紅趨勢)"])
@@ -627,12 +639,27 @@ def verdict_table(d):
     return pd.DataFrame(rows, columns=["指標", "目前數值", "判讀規則"])
 
 
+def price_below_ribbon(row):
+    """收盤是否同時低於短、中期均線"""
+    return bool(row["Close"] < row["MA_short"] and row["Close"] < row["MA_mid"])
+
+
+def ribbon_label(row):
+    if not row["ribbon_up"]:
+        return "藍色(空頭排列)"
+    if price_below_ribbon(row):
+        return "紅色(均線仍多頭排列，但價格已跌破緞帶)"
+    return "紅色(多頭排列)"
+
+
 def generate_call(d):
     last = d.iloc[-1]
     score = 0
     reasons = []
 
-    if last["ribbon_up"]:
+    if last["ribbon_up"] and price_below_ribbon(last):
+        reasons.append("中期緞帶仍為紅，但收盤已低於兩條均線 → 不加多頭分")
+    elif last["ribbon_up"]:
         score += 1; reasons.append("中期緞帶為紅（多頭排列）")
     else:
         score -= 1; reasons.append("中期緞帶為藍（空頭排列）")
@@ -644,6 +671,8 @@ def generate_call(d):
             score += 0; reasons.append("K線為紅K反轉，但主力籌碼未同步上升 → 單獨出現，訊號較弱")
     elif last["candle_cat"] == "darkblue_cont":
         score += 1; reasons.append("K線屬多頭延續類別")
+    elif last["candle_cat"] == "neutral":
+        reasons.append("K線趨勢不明，不加減分")
     else:
         score -= 1; reasons.append("K線屬空頭類別")
 
@@ -750,6 +779,7 @@ def generate_ai_prompt(d, ticker, interval_label, period, call, score, reasons, 
     candle_cat_zh = {
         "red_signal": "紅K(看漲反轉訊號)", "yellow_signal": "黃K(看跌反轉訊號)",
         "darkblue_cont": "深藍K(漲勢延續)", "lightblue_cont": "淺藍K(跌勢延續)",
+        "neutral": "灰K(趨勢不明)",
     }.get(last["candle_cat"], last["candle_cat"])
 
     targets_text = "無明確歷史動能位資料"
@@ -779,7 +809,7 @@ K線週期：{interval_label}（資料範圍：{period}）
 
 【面板1：K線形態 + 中期趨勢緞帶】
 今日K線分類：{candle_cat_zh}
-中期趨勢緞帶：{"紅色(多頭排列)" if last["ribbon_up"] else "藍色(空頭排列)"}
+中期趨勢緞帶：{ribbon_label(last)}
 短期均線：{last["MA_short"]:.2f}　中期均線：{last["MA_mid"]:.2f}
 關鍵動能壓力/支撐位：${last["key_level"]:.2f}（近40根K棒最大量K棒高點；{"目前正在測試此關鍵位" if last["near_key_level"] else "目前價格未接近此關鍵位"}）
 突破後潛在動能目標序列：{targets_text}
@@ -869,7 +899,7 @@ with tab1:
             d = compute_all(df, short_ma, mid_ma)
             d = detect_patterns(d)
             insider_df = load_insider_buys(ticker) if show_insider else pd.DataFrame(columns=["Date", "Insider", "Position", "Shares", "Value"])
-            d = attach_insider_signals(d, insider_df)
+            d = attach_insider_signals(d, insider_df, interval)
             momentum_levels = find_momentum_levels(d)
             fig = build_chart(d, ticker, momentum_levels)
             st.plotly_chart(fig, use_container_width=True)
@@ -945,7 +975,7 @@ with tab2:
                 else:
                     sd = compute_all(sdf, 20, 60)
                     sd = detect_patterns(sd)
-                    sd = attach_insider_signals(sd, pd.DataFrame(columns=["Date", "Insider", "Position", "Shares", "Value"]))
+                    sd = attach_insider_signals(sd, pd.DataFrame(columns=["Date", "Insider", "Position", "Shares", "Value"]), scan_interval)
                     recent_s = sd.iloc[-scan_lookback:]
                     hit = recent_s["volatility_hole_confirmed"].fillna(False)
                     last_row = sd.iloc[-1]
