@@ -107,9 +107,11 @@ def load_insider_buys(tk):
 # ----------------------------- 指標計算 -----------------------------
 def compute_all(df, short, mid):
     d = df.copy()
+    d.attrs["mid_ma"] = mid
     d["MA_short"] = d["Close"].rolling(short).mean()
     d["MA_mid"] = d["Close"].rolling(mid).mean()
     d["ribbon_up"] = d["MA_short"] > d["MA_mid"]
+    d["ribbon_ready"] = d["MA_short"].notna() & d["MA_mid"].notna()   # False = 資料不足，不能當成藍緞帶
 
     # ---- 面板1：K線訊號分類 ----
     win = 5
@@ -121,7 +123,7 @@ def compute_all(df, short, mid):
     cat[bullish_body & swing_low] = "red_signal"          # 看漲反轉訊號
     cat[(~bullish_body) & swing_high] = "yellow_signal"    # 看跌反轉訊號
     # 延續類別看趨勢(緞帶方向+價格位置)，不看單根K棒漲跌
-    ribbon_ready = d["MA_short"].notna() & d["MA_mid"].notna()
+    ribbon_ready = d["ribbon_ready"]
     ribbon_low = d[["MA_short", "MA_mid"]].min(axis=1)
     ribbon_high = d[["MA_short", "MA_mid"]].max(axis=1)
     up_trend = ribbon_ready & d["ribbon_up"] & (d["Close"] >= ribbon_low)
@@ -244,7 +246,7 @@ def detect_patterns(d):
     d["mid_term_hold_signal"] = (d["whale_slope20"] > 0.5) & (d["whale_pct"] > d["retail_pct"])
 
     # 【新增3】波動性凹陷(高品質版)：凹陷發生前，緞帶必須是持續下降的藍色緞帶 (至少近15根K棒中60%為藍)
-    pre_descending_ribbon = (~d["ribbon_up"]).shift(1).rolling(15).mean() >= 0.6
+    pre_descending_ribbon = (d["ribbon_ready"] & ~d["ribbon_up"]).shift(1).rolling(15).mean() >= 0.6
     d["volatility_hole_confirmed"] = d["volatility_hole"] & pre_descending_ribbon.fillna(False)
     d["flag_near_bottom"] = near_bottom.fillna(False)
     d["flag_tight_range"] = tight_range.fillna(False)
@@ -388,7 +390,7 @@ def support_levels_below(momentum_levels, price, n=2):
 
 def ribbon_duration_info(d):
     """回傳 (目前緞帶方向是否上漲, 目前這一段已持續幾根K棒, 先前同方向各段長度清單)"""
-    segs = ribbon_segments(d)
+    segs = ribbon_segments(d[d["ribbon_ready"]])
     if not segs:
         return None, 0, []
     start, end, up = segs[-1]
@@ -591,12 +593,39 @@ def build_chart(d, ticker, momentum_levels=None):
     return fig
 
 
+def fmt_ma(v):
+    return "資料不足" if pd.isna(v) else f"{v:.2f}"
+
+
+def bars_required(col, d):
+    """各型態至少需要幾根K棒才算得出來；不在表中的型態回傳0"""
+    ready = d["ribbon_ready"].to_numpy()
+    # 首根兩條均線都有值的K棒序號；完全沒有時用設定的均線長度
+    mid = int(ready.argmax()) + 1 if ready.any() else max(int(d.attrs.get("mid_ma", 60)), len(d) + 1)
+    return {
+        "sell_signal": mid + 59,
+        "volatility_hole": 64,
+        "volatility_hole_confirmed": max(64, mid + 15),
+        "dual_volatility_hole": max(64, mid + 15),
+        "accumulation_zone": 60,
+        "ribbon_breakdown_confirmed": mid + 2,
+    }.get(col, 0)
+
+
+def signal_note(col, d):
+    """突破類訊號若目前已失守，加上註記"""
+    last = d.iloc[-1]
+    if col in ("key_level_breakout", "support_retest_confirmed") and not last["Close"] > last["key_level"]:
+        return "(目前收盤未站在關鍵位之上)"
+    return ""
+
+
 def verdict_table(d):
     last = d.iloc[-1]
     rows = []
 
     rows.append(["K線訊號", last["candle_cat"], "紅=看漲反轉／黃=看跌反轉／深藍=漲勢延續／淺藍=跌勢延續／neutral(灰)=趨勢不明"])
-    rows.append(["中期趨勢緞帶", ribbon_label(last), f"短均{last['MA_short']:.2f} vs 中均{last['MA_mid']:.2f}"])
+    rows.append(["中期趨勢緞帶", ribbon_label(last), f"短均{fmt_ma(last['MA_short'])} vs 中均{fmt_ma(last['MA_mid'])}"])
     rows.append(["技術專家情緒", f"{last['te_bar']:.1f}", "≥50 看漲情緒／<50 看跌情緒"])
     rows.append(["主力(鯨魚)佔比", f"{last['whale_pct']:.1f}%", "≥50% 有撐；≥75% 具備噴出動能"])
     rows.append(["主力籌碼斜率(20K棒)", f"{last['whale_slope20']:.2f}", ">0.5 代表主力持續加碼(籌碼翻紅趨勢)"])
@@ -626,7 +655,9 @@ def verdict_table(d):
         occurred = d[col].fillna(False)
         if occurred.any():
             bars_ago = len(d) - 1 - np.where(occurred.values)[0][-1]
-            rows.append([label, f"最近一次：{bars_ago} 根K棒前", rule])
+            rows.append([label, f"最近一次：{bars_ago} 根K棒前{signal_note(col, d)}", rule])
+        elif len(d) < bars_required(col, d):
+            rows.append([label, f"資料不足(需{bars_required(col, d)}根K棒)", rule])
         else:
             rows.append([label, "近期無", rule])
 
@@ -645,6 +676,8 @@ def price_below_ribbon(row):
 
 
 def ribbon_label(row):
+    if not row["ribbon_ready"]:
+        return "無法判定(均線資料不足)"
     if not row["ribbon_up"]:
         return "藍色(空頭排列)"
     if price_below_ribbon(row):
@@ -657,7 +690,9 @@ def generate_call(d):
     score = 0
     reasons = []
 
-    if last["ribbon_up"] and price_below_ribbon(last):
+    if not last["ribbon_ready"]:
+        reasons.append("均線資料不足，緞帶方向無法判定，不加減分")
+    elif last["ribbon_up"] and price_below_ribbon(last):
         reasons.append("中期緞帶仍為紅，但收盤已低於兩條均線 → 不加多頭分")
     elif last["ribbon_up"]:
         score += 1; reasons.append("中期緞帶為紅（多頭排列）")
@@ -719,7 +754,10 @@ def generate_call(d):
     if last["near_key_level"]:
         near_desc = "壓力" if last["Close"] < last["key_level"] else "支撐"
         reasons.append(f"目前價格接近關鍵動能位 ${last['key_level']:.2f}，該處可能形成{near_desc}，留意反應")
-    if recent["key_level_breakout"].fillna(False).any():
+    holds_key = last["Close"] > last["key_level"]
+    if recent["key_level_breakout"].fillna(False).any() and not holds_key:
+        reasons.append(f"近{lookback}根K棒內曾突破關鍵動能位，但目前收盤未站在 ${last['key_level']:.2f} 之上，不加分")
+    elif recent["key_level_breakout"].fillna(False).any():
         score += 2; reasons.append(f"近{lookback}根K棒內站上關鍵動能位 ${last['key_level']:.2f} → 買入確認訊號")
     if "internal_confirmed_signal" in recent.columns and recent["internal_confirmed_signal"].fillna(False).any():
         score += 3; reasons.append("近期出現「內部人真實買進+看漲K線」同步，屬最高等級確認訊號")
@@ -729,7 +767,7 @@ def generate_call(d):
         score += 3; reasons.append("近期出現「突破前高+主力籌碼同步上升」強勢突破買入訊號，可順勢加碼")
     if last["accumulation_zone"]:
         score += 1; reasons.append("目前處於「吸籌區間」(橫盤整理+主力持續買進)，建議耐心持有、不追高殺低")
-    if recent["support_retest_confirmed"].fillna(False).any():
+    if recent["support_retest_confirmed"].fillna(False).any() and holds_key:
         score += 3; reasons.append("近期出現「突破關鍵位後回測不破」確認訊號，比單純突破更可靠，阻力已翻轉為支撐")
     if recent["ribbon_breakdown_confirmed"].fillna(False).any():
         score -= 4; reasons.append("⚠️ 連續3天收盤跌破緞帶下緣，多頭論點已失效，這不是紅黃K線交替的雜訊，是真正的轉空訊號")
@@ -772,7 +810,9 @@ def generate_ai_prompt(d, ticker, interval_label, period, call, score, reasons, 
         occurred = d[col].fillna(False)
         if occurred.any():
             bars_ago = len(d) - 1 - np.where(occurred.values)[0][-1]
-            pattern_lines.append(f"- {label}：最近一次出現在 {bars_ago} 根K棒前")
+            pattern_lines.append(f"- {label}：最近一次出現在 {bars_ago} 根K棒前{signal_note(col, d)}")
+        elif len(d) < bars_required(col, d):
+            pattern_lines.append(f"- {label}：資料不足，無法計算(需{bars_required(col, d)}根K棒，目前{len(d)}根)")
         else:
             pattern_lines.append(f"- {label}：近期未出現")
 
@@ -792,7 +832,7 @@ def generate_ai_prompt(d, ticker, interval_label, period, call, score, reasons, 
     supports_text = " → ".join(f"${lv:,.2f}" for lv in supports) if supports else "價格下方無明確歷史動能位"
     rib_up, rib_len, rib_prior = ribbon_duration_info(d)
     if rib_up is None:
-        ribbon_dur_text = "無資料"
+        ribbon_dur_text = "均線資料不足，無法判定"
     else:
         prior_txt = "、".join(str(x) for x in rib_prior[-3:]) if rib_prior else "無先前紀錄"
         ribbon_dur_text = f"目前{'紅' if rib_up else '藍'}緞帶已持續 {rib_len} 根K棒（先前同色緞帶各段長度：{prior_txt} 根）"
@@ -810,7 +850,7 @@ K線週期：{interval_label}（資料範圍：{period}）
 【面板1：K線形態 + 中期趨勢緞帶】
 今日K線分類：{candle_cat_zh}
 中期趨勢緞帶：{ribbon_label(last)}
-短期均線：{last["MA_short"]:.2f}　中期均線：{last["MA_mid"]:.2f}
+短期均線：{fmt_ma(last["MA_short"])}　中期均線：{fmt_ma(last["MA_mid"])}
 關鍵動能壓力/支撐位：${last["key_level"]:.2f}（近40根K棒最大量K棒高點；{"目前正在測試此關鍵位" if last["near_key_level"] else "目前價格未接近此關鍵位"}）
 突破後潛在動能目標序列：{targets_text}
 下方支撐位序列(由近到遠)：{supports_text}
@@ -992,7 +1032,7 @@ with tab2:
                     results.append({
                         "股票代碼": tk, "狀態": "OK", "現價": round(float(last_row["Close"]), 2),
                         "波動性凹陷+下降藍緞帶": hit_text, "最近幾根K棒前": bars_text,
-                        "緞帶方向": "紅(多頭)" if last_row["ribbon_up"] else "藍(空頭)",
+                        "緞帶方向": ribbon_label(last_row),
                         "主力佔比%": round(float(last_row["whale_pct"]), 1),
                         "系統建議": call_s, "評分": score_s,
                         "築底條件檢查": diagnosis,
